@@ -1,167 +1,78 @@
+<img src=".github/banner.jpg" alt="StockFlow: 40 orders arrive for 10 units, 10 are created and nothing is oversold" width="100%">
+
 # StockFlow
 
-Inventory and sales mini ERP module: Go + PostgreSQL API with a React + TypeScript UI. A warehouse supervisor manages products, adjusts stock and records sales orders that consume stock.
+An inventory and sales app that never sells what isn't on the shelf. There are 8 monitors in the seed data. Try to sell 9:
 
-## Run it
+```
+POST /api/orders
+{"customer":"Demo","items":[{"sku":"ELC-1004","qty":9}]}
 
-Requires Docker with Compose.
+409 Conflict
+{"error":{"code":"INSUFFICIENT_STOCK","message":"Insufficient stock: 8 available","sku":"ELC-1004","available":8}}
+```
+
+That refusal is the point of the project. One of the tests sends 40 orders at once for 10 units: exactly 10 go through and the stock ends at 0.
+
+Around it is a small inventory and sales module, a Go and PostgreSQL API with a React and TypeScript UI. A supervisor manages products, moves stock in and out, and records orders that take from it. It follows a written brief, with a few extras.
 
 ```sh
 docker compose up --build
 ```
 
-| What | Where |
-| --- | --- |
-| App | http://localhost:3000 |
-| API | http://localhost:8080 |
-| Postgres | `localhost:5433`, user, password and database all `stockflow` |
+Then open http://localhost:3000. The API is on 8080 and Postgres on 5433, with user, password and database all `stockflow`. `FRONTEND_PORT`, `BACKEND_PORT` and `POSTGRES_PORT` change that. Seed data loads on the first start only, and `docker compose down -v` resets it.
 
-Migrations and seed data apply automatically on the first start. To start again from a clean database, run `docker compose down -v`.
+**There is no login.** Anyone who can reach the API can change stock.
 
-Host ports can be changed with `FRONTEND_PORT`, `BACKEND_PORT` and `POSTGRES_PORT`. Postgres uses 5433 so it does not collide with a local Postgres on 5432.
+## Why it can't oversell
 
-### Development mode
+- Stock drops in one guarded `UPDATE ... WHERE stock >= qty`, with `CHECK (stock >= 0)` behind it. Nothing reads first, so no second order can slip in between
+- An order is one transaction. If one item is short, nothing is saved
+- Products are locked in SKU order, so two orders can't block each other
+- Cancelling puts the stock back, once, even if you ask twice
+- Every change writes a movement, and stock always equals in minus out
 
-Requires Go 1.26+ and Node 22+. Run each command in its own terminal, from the repository root.
+Prices work the same way: they come from the database, and whatever price a client sends is ignored.
+
+## Routes
+
+| Route | What it does |
+|---|---|
+| `GET /api/products` | List. Takes `search`, `status` (`active`, `inactive`, `low_stock`), `page`, `limit` |
+| `GET /api/products/summary` | Totals for the summary cards |
+| `POST /api/products`, `PUT` and `DELETE /api/products/{id}` | Create, update, delete |
+| `POST /api/products/{id}/stock` | Move stock: `{"type":"in","qty":10,"note":"Restock"}` |
+| `GET /api/products/{id}/movements` | Stock history |
+| `GET /api/orders`, `GET /api/orders/{id}` | List and details |
+| `POST /api/orders` | Create, as above |
+| `POST /api/orders/{id}/cancel` | Cancel and restore stock |
+| `GET /api/reports/daily-sales?date=` | One day in Asia/Jakarta time, without cancelled orders |
+
+House rules:
+- Send an `Idempotency-Key` header with an order and a retry returns the first order instead of a second one
+- Low stock means 10 or fewer
+- Inactive products can't be ordered
+- Products with history can't be deleted, and a SKU used in an order can't be renamed
+
+## Working on it
+
+You need Go 1.26 and Node 22. From the root, each in its own terminal:
 
 ```sh
 docker compose up -d db
-cd backend && go run ./cmd/api      # http://localhost:8080
-cd frontend && npm ci && npm run dev # http://localhost:5173
+cd backend && go run ./cmd/api         # http://localhost:8080
+cd frontend && npm ci && npm run dev   # http://localhost:5173
 ```
 
-The Vite dev server proxies `/api` to `localhost:8080`, and nginx does the same in the Compose setup. The browser therefore always sees one origin, so the backend needs no CORS middleware.
-
-## Tests
-
-The backend tests need Postgres. They create and drop their own `stockflow_test` database, so `stockflow` is untouched.
+Tests:
 
 ```sh
-docker compose up -d db
-cd backend && go test ./...                # needs Go on the host
-docker compose run --rm backend-test       # with -race, needs only Docker
-
+docker compose run --rm backend-test   # real handlers, real Postgres, race detector. Needs only Docker
 cd frontend && npm ci && npm test
 ```
 
-The backend tests drive the real HTTP handlers against a real database:
+Backend tests use their own `stockflow_test` database, so your data is safe.
 
-- Insufficient stock rolls back everything, including lines that had already been decremented.
-- A successful order writes items and movements and updates stock.
-- 40 concurrent orders for 10 units produce exactly 10 orders, and stock ends at 0.
-- Orders listing the same SKUs in opposite order do not deadlock.
-- Two concurrent cancels restore stock once.
-- Concurrent retries with one `Idempotency-Key` create one order.
-- `stock = SUM(in) - SUM(out)` holds after every scenario and for the seed data.
+**Not there yet:** a migration tool, login, paging for movements, browser tests and CI.
 
-The frontend tests cover validation, formatting, routing and error-envelope parsing.
-
-## API
-
-The contract in the brief is implemented as specified. Errors share one envelope:
-
-```json
-{ "error": { "code": "INSUFFICIENT_STOCK", "message": "Insufficient stock: 3 available", "sku": "ELC-1004", "available": 3 } }
-```
-
-`details` lists `{field, message}` pairs on a 400. Error codes are `VALIDATION_ERROR`, `NOT_FOUND`, `INSUFFICIENT_STOCK`, `PRODUCT_HAS_HISTORY`, `SKU_EXISTS`, `SKU_IN_USE`, `ORDER_ALREADY_CANCELLED`, `IDEMPOTENCY_KEY_REUSED` and `INTERNAL_ERROR`.
-
-### Additions to the contract
-
-The UI needs these, and existing behaviour does not change:
-
-| Addition | Why |
-| --- | --- |
-| `GET /api/products?status=active\|inactive\|low_stock` | Filters must apply across all pages, not only the visible one |
-| `GET /api/products/summary` | Summary cards must not be computed from one page of rows |
-| `GET /api/orders?page=&limit=` | Without a list, earlier orders cannot be opened or cancelled |
-| `Idempotency-Key` on `POST /api/orders` | Bonus. A replay returns the original order and the `Idempotency-Replayed: true` header |
-| `GET /api/reports/daily-sales?date=` | Bonus. Days are Asia/Jakarta and cancelled orders are excluded |
-
-### curl examples
-
-```sh
-API=http://localhost:8080/api
-
-# List and search
-curl "$API/products?search=cable&page=1&limit=5"
-
-# Create, then update (use the id returned by the create call)
-curl -X POST $API/products -d '{"sku":"DEMO-1","name":"Demo Item","price":15000}'
-curl -X PUT $API/products/1 -d '{"sku":"ELC-1001","name":"USB-C Cable 1m","price":47000}'
-
-# Adjust stock. Overdrawing returns 409 with the available quantity
-curl -X POST $API/products/1/stock -d '{"type":"in","qty":10,"note":"Restock"}'
-curl -X POST $API/products/1/stock -d '{"type":"out","qty":999999}'
-curl $API/products/1/movements
-
-# Delete. Returns 409 PRODUCT_HAS_HISTORY when movements exist
-curl -i -X DELETE $API/products/1
-
-# Create an order. Prices and total come from the server
-curl -X POST $API/orders -H 'Idempotency-Key: demo-1' \
-  -d '{"customer":"PT Maju Jaya","items":[{"sku":"ELC-1002","qty":2},{"sku":"PKG-3001","qty":10}]}'
-
-# Insufficient stock: 409 naming the SKU, and nothing changes
-curl -X POST $API/orders -d '{"customer":"PT Maju Jaya","items":[{"sku":"PKG-3003","qty":999}]}'
-
-# Read and cancel. A second cancel returns 409
-curl $API/orders/1
-curl -X POST $API/orders/1/cancel
-
-# Aggregates
-curl $API/products/summary
-curl "$API/reports/daily-sales?date=2026-11-06"
-```
-
-## Design decisions
-
-**Stock safety.** Stock only changes through a guarded statement such as `UPDATE products SET stock = stock - $2 WHERE sku = $1 AND stock >= $2`. Concurrent transactions queue on the row lock, and each re-evaluates the guard against the committed value, so there is no SELECT-then-UPDATE window. `CHECK (stock >= 0)` is the backstop. The `available` value in a 409 is read only after the guard has already refused.
-
-**Atomic orders.** One transaction covers the order, items, stock decrements and movements. Any failure rolls back all of them, so a failed order leaves no trace except a skipped order id.
-
-**Deadlock avoidance.** An order decrements its products in SKU order, whatever order the client listed them in. Cancelling uses the same order.
-
-**Price integrity.** `unit_price` comes from `RETURNING` on the same `UPDATE` that takes the stock, so price and stock are read under one row lock. Price fields sent by a client are ignored.
-
-**`last_movement_at` is derived.** A correlated subquery reads it from `stock_movements`, served by an index on `(product_id, created_at DESC, id DESC)`. It cannot drift from the ledger and needs no extra write. Maintaining a column would only pay off on far larger lists.
-
-**Movements are the ledger.** Orders and cancellations write movements too (`Order #12`, `Order #12 cancelled`). The product endpoints accept no stock field, so every unit of stock is explained by a movement.
-
-**Deleting relies on foreign keys.** `DELETE` runs directly and a foreign key violation becomes `PRODUCT_HAS_HISTORY`. A check-then-delete could miss a movement inserted in between.
-
-**Schema changes from the brief.**
-- `sales_orders.total` is `BIGINT`, because `INTEGER` overflows near Rp 2.1 billion. For the same reason the stock value sum uses `BIGINT`, and JavaScript numbers hold these values exactly.
-- `sales_orders` gains `idempotency_key` and `request_hash`. Inserting the order first makes the unique index serialize concurrent retries, so no extra table is needed. A failed attempt rolls back and does not burn the key.
-- `sales_order_items` gains `UNIQUE (order_id, sku)` and a `unit_price >= 0` check.
-
-**Renaming a SKU.** A SKU that orders reference cannot change: the update returns 409 `SKU_IN_USE`. Rewriting it would alter order history.
-
-**Behaviour the brief leaves open.**
-- Inactive products cannot be ordered (400), but their stock can still be adjusted and cancellations still restore it.
-- Low stock means `stock <= 10` regardless of status, and the filter and the card use the same rule.
-- Total stock value includes inactive products, because the goods are still in the warehouse.
-
-**Few dependencies.** The backend uses the standard library router (Go 1.22 method patterns) and `pgx`. The frontend uses React only, with a small hash router, a `useAsync` hook that aborts stale requests, and the native `<dialog>` element.
-
-## What I would improve
-
-- Use a real migration tool. The Postgres image only runs the SQL files on an empty volume, so schema changes currently require `docker compose down -v`.
-- Add authentication and record who made each movement. Anyone who can reach the API can change stock today.
-- Paginate `GET /api/products/{id}/movements`, which returns all history.
-- Report every insufficient SKU in one 409. The contract has room for one, so a user with several short lines finds them one at a time.
-- Replace the SKU suggestion list, which loads the first 100 active products, with a server-side search.
-- Add a `pg_trgm` index if `ILIKE` search becomes slow, and keyset pagination for deep pages.
-- Expire old idempotency keys, and add metrics and structured request logs.
-- Add browser end-to-end tests to the repository, and CI to run all tests.
-
-## Time spent and how this was built
-
-This was built in one Claude Code (AI) session, so the elapsed time says nothing about how long a person would need, and no human hours were spent writing the code.
-
-Checked during that session:
-
-- `docker compose up --build` from an empty volume brings up all three services with migrations and seed applied.
-- `docker compose run --rm backend-test` passes with the race detector on. Removing the stock guard makes the overselling tests fail, which confirms they can catch the bug.
-- `npm test`, `npm run build` and `oxlint` pass.
-- A scripted browser run passed all 33 checks across every screen, both through the Vite dev server and through the Compose stack. It covers the 409 and 400 displays, cancelling, and the error state with the backend stopped.
+Built in one Claude Code (AI) session. The backend uses only the Go standard library and `pgx`, the frontend only React.
